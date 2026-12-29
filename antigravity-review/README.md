@@ -39,3 +39,49 @@ A real run needs `GOOGLE_CLOUD_PROJECT` (and optionally `GOOGLE_CLOUD_LOCATION`,
 - `0`: review written (or dry run done).
 - `2`: bad arguments or missing `GOOGLE_CLOUD_PROJECT`.
 - `3`: the model run failed; a short failure comment is written to `--out`.
+
+## Use it in a repository
+
+`.github/workflows/antigravity-review.yml` is the reusable workflow. Each calling repository
+needs the four `ANTIGRAVITY_*` repository variables that `gcp/setup.sh` prints; until they are set
+the job does a dry run and posts nothing.
+
+- A repository with `open-agent-pr.yml` (like this one) also calls it from that workflow, as a
+  job after `open-pr`. Agent PRs are opened with the workflow token, which does not fire
+  `pull_request` events, so that job is the only place that sees them. GitHub refuses to load a
+  workflow that calls a reusable workflow missing from `main`, so that job is added in a
+  follow-up PR once this file is on `main`.
+- Any other repository adds this file as `.github/workflows/antigravity-review.yml`:
+
+```yaml
+name: Antigravity review
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions: {}
+
+jobs:
+  antigravity-review:
+    if: github.actor != 'dependabot[bot]'
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      id-token: write
+    uses: th3Wheel/prime-directives/.github/workflows/antigravity-review.yml@main
+    with:
+      pr_number: ${{ github.event.pull_request.number }}
+      head_sha: ${{ github.event.pull_request.head.sha }}
+      gcp_project: ${{ vars.ANTIGRAVITY_GCP_PROJECT }}
+      gcp_location: ${{ vars.ANTIGRAVITY_GCP_LOCATION }}
+      wif_provider: ${{ vars.ANTIGRAVITY_WIF_PROVIDER }}
+      service_account: ${{ vars.ANTIGRAVITY_SERVICE_ACCOUNT }}
+```
+
+Always call it at `@main`: the Google provider trusts only the copy on `main`.
+
+The workflow has two jobs. `review` holds the Google sign-in and runs the model with a read-only
+GitHub token; `post` has write access to the PR and posts the comment, once per head commit. A
+failed review fails the job and posts a short "could not finish" comment that names only the
+error type; the details are in the run log, where the project ID and account are masked.
