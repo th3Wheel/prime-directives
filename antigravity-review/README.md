@@ -6,6 +6,7 @@ different vendor, and it only ever posts a comment.
 
 It signs in to Vertex AI with Application Default Credentials only and never takes an API key.
 In GitHub Actions those credentials come from Workload Identity Federation, so no key is stored.
+`gcp/` holds the one-time Google Cloud setup script and its undo; see `gcp/README.md`.
 
 ## What the reviewer can do
 
