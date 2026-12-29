@@ -1,0 +1,42 @@
+# Lint, type checks and tests for antigravity-review/ (the Antigravity PR review tool and its gcp scripts).
+name: Antigravity review tool
+on:
+  push:
+    branches: ['agent/**']
+    paths: ['antigravity-review/**', '.github/workflows/antigravity-review*.yml']
+  pull_request:
+    branches: [main]
+    paths: ['antigravity-review/**', '.github/workflows/antigravity-review*.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    # A push to an agent branch with an open PR fires both events; keep only the push run for agent/** branches.
+    if: github.event_name == 'push' || !startsWith(github.head_ref, 'agent/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: antigravity-review
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.11.32'
+          enable-cache: false
+      - name: Install (locked)
+        run: uv sync --frozen
+      - name: Ruff lint
+        run: uv run --frozen ruff check .
+      - name: Ruff format
+        run: uv run --frozen ruff format --check .
+      - name: ty
+        run: uv run --frozen ty check
+      - name: Shellcheck the gcp scripts
+        run: shellcheck gcp/setup.sh gcp/undo.sh
+      - name: Tests
+        run: uv run --frozen pytest

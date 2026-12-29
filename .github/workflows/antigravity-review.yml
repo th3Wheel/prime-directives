@@ -1,0 +1,245 @@
+# Reusable Antigravity reviewer: the second, independent AI review next to ai-review.yml (Claude).
+# It runs the Google Antigravity SDK (antigravity-review/) on Vertex AI and posts one comment per
+# head commit. It never approves, requests changes or marks a PR ready.
+#
+# Sign-in is keyless: the GitHub OIDC token is exchanged through Workload Identity Federation for a
+# service account that can only call Vertex AI models (antigravity-review/gcp/setup.sh). The
+# provider only trusts this file on main, so callers must use @main.
+#
+# Call it from any repo owned by th3Wheel, granting these permissions:
+#
+#   jobs:
+#     antigravity-review:
+#       permissions: {contents: read, pull-requests: write, issues: write, id-token: write}
+#       uses: th3Wheel/prime-directives/.github/workflows/antigravity-review.yml@main
+#       with:
+#         pr_number: ${{ github.event.pull_request.number }}
+#         gcp_project: ${{ vars.ANTIGRAVITY_GCP_PROJECT }}
+#         gcp_location: ${{ vars.ANTIGRAVITY_GCP_LOCATION }}
+#         wif_provider: ${{ vars.ANTIGRAVITY_WIF_PROVIDER }}
+#         service_account: ${{ vars.ANTIGRAVITY_SERVICE_ACCOUNT }}
+#
+# With any of the variables unset, or for a PR from a fork, the job does a dry run: it checks the
+# inputs and builds the prompt, writes a note to the job summary, and posts nothing.
+name: Antigravity review
+on:
+  workflow_call:
+    inputs:
+      pr_number:
+        description: Pull request number to review
+        type: string
+        required: true
+      head_sha:
+        description: Head commit to review; empty means the PR's current head
+        type: string
+        default: ''
+      gcp_project:
+        type: string
+        default: ''
+      gcp_location:
+        type: string
+        default: ''
+      wif_provider:
+        description: Full resource name of the workload identity provider
+        type: string
+        default: ''
+      service_account:
+        type: string
+        default: ''
+      model:
+        description: Vertex AI model name; empty uses the SDK default
+        type: string
+        default: ''
+      max_model_calls:
+        type: string
+        default: '40'
+
+permissions: {}
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency:
+      group: antigravity-review-${{ github.repository }}-${{ inputs.pr_number }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      pull-requests: read
+      id-token: write   # GitHub OIDC token, exchanged for a short-lived Google token
+    outputs:
+      has_comment: ${{ steps.result.outputs.has_comment }}
+      head_sha: ${{ steps.pr.outputs.head_sha }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      PR: ${{ inputs.pr_number }}
+    steps:
+      - name: Read the pull request and decide live or dry run
+        id: pr
+        env:
+          INPUT_SHA: ${{ inputs.head_sha }}
+          GCP_PROJECT: ${{ inputs.gcp_project }}
+          WIF_PROVIDER: ${{ inputs.wif_provider }}
+          SERVICE_ACCOUNT: ${{ inputs.service_account }}
+        run: |
+          set -euo pipefail
+          [[ "$PR" =~ ^[0-9]+$ ]] || { echo "::error::pr_number must be a number"; exit 1; }
+          for v in "$GCP_PROJECT" "$WIF_PROVIDER" "$SERVICE_ACCOUNT"; do
+            [ -z "$v" ] || echo "::add-mask::$v"
+          done
+          gh api "repos/$REPO/pulls/$PR" > "$RUNNER_TEMP/pr.json"
+          head=$(jq -r .head.sha "$RUNNER_TEMP/pr.json")
+          sha=${INPUT_SHA:-$head}
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::head_sha must be a full commit SHA"; exit 1; }
+          base=$(jq -r .base.ref "$RUNNER_TEMP/pr.json")
+          head_repo=$(jq -r '.head.repo.full_name // ""' "$RUNNER_TEMP/pr.json")
+          jq -r .title "$RUNNER_TEMP/pr.json" | head -c 300 > "$RUNNER_TEMP/title.txt"
+          mode=live; reason=""
+          if [ -z "$GCP_PROJECT" ] || [ -z "$WIF_PROVIDER" ] || [ -z "$SERVICE_ACCOUNT" ]; then
+            mode=dry; reason="the ANTIGRAVITY_* repository variables are not all set"
+          elif [ "$head_repo" != "$REPO" ]; then
+            mode=dry; reason="the PR comes from a fork"
+          fi
+          {
+            echo "head_sha=$sha"
+            echo "base_ref=$base"
+            echo "mode=$mode"
+            echo "reason=$reason"
+          } >> "$GITHUB_OUTPUT"
+          echo "PR #$PR head ${sha:0:12} base $base: $mode${reason:+ ($reason)}"
+
+      - name: Check out the pull request head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.pr.outputs.head_sha }}
+          path: pr-head
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The reviewer may read only this directory: the head checkout (no .git, no symlinks) and the diff.
+      # The Google credentials file stays in the runner workspace, outside it.
+      - name: Build the review workspace
+        env:
+          BASE: ${{ steps.pr.outputs.base_ref }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/review" "$RUNNER_TEMP/out"
+          mv "$GITHUB_WORKSPACE/pr-head" "$RUNNER_TEMP/review/src"
+          git -C "$RUNNER_TEMP/review/src" diff --no-color --no-ext-diff "origin/$BASE...HEAD" > "$RUNNER_TEMP/review/pr.diff"
+          rm -rf "$RUNNER_TEMP/review/src/.git"
+          find "$RUNNER_TEMP/review/src" -type l -print -delete | sed 's/^/removed symlink: /'
+          echo "Diff: $(wc -l < "$RUNNER_TEMP/review/pr.diff") lines"
+
+      # The tool always comes from this repo's main, the same code the federation condition trusts.
+      - name: Check out the review tool (prime-directives main)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: th3Wheel/prime-directives
+          ref: main
+          path: .antigravity-tool
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.11.32'
+          enable-cache: false
+
+      - name: Install the review tool (locked)
+        run: uv sync --frozen --no-dev --project .antigravity-tool/antigravity-review
+
+      - name: Sign in to Google Cloud (keyless)
+        if: steps.pr.outputs.mode == 'live'
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          project_id: ${{ inputs.gcp_project }}
+          workload_identity_provider: ${{ inputs.wif_provider }}
+          service_account: ${{ inputs.service_account }}
+          create_credentials_file: true
+          export_environment_variables: true
+
+      - name: Run the Antigravity review
+        id: run
+        env:
+          MODE: ${{ steps.pr.outputs.mode }}
+          REASON: ${{ steps.pr.outputs.reason }}
+          SHA: ${{ steps.pr.outputs.head_sha }}
+          BASE: ${{ steps.pr.outputs.base_ref }}
+          GOOGLE_CLOUD_PROJECT: ${{ inputs.gcp_project }}
+          GOOGLE_CLOUD_LOCATION: ${{ inputs.gcp_location }}
+          MODEL: ${{ inputs.model }}
+          MAX_CALLS: ${{ inputs.max_model_calls }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -uo pipefail
+          args=(--workspace "$RUNNER_TEMP/review" --diff "$RUNNER_TEMP/review/pr.diff" --repo "$REPO" --pr "$PR"
+                --head-sha "$SHA" --base-ref "$BASE" "--title=$(cat "$RUNNER_TEMP/title.txt")"
+                --out "$RUNNER_TEMP/out/review.md" --run-url "$RUN_URL" "--model=$MODEL"
+                --max-model-calls "$MAX_CALLS")
+          [ "$MODE" = live ] || args+=(--dry-run)
+          uv run --frozen --no-dev --project .antigravity-tool/antigravity-review antigravity-review "${args[@]}"
+          rc=$?
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          if [ "$MODE" != live ]; then
+            echo "### Antigravity review: dry run, nothing posted" >> "$GITHUB_STEP_SUMMARY"
+            echo "Reason: $REASON. Setup: antigravity-review/gcp/README.md in th3Wheel/prime-directives." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit 0
+
+      - name: Keep the comment for the posting job
+        id: result
+        run: |
+          set -euo pipefail
+          if [ -s "$RUNNER_TEMP/out/review.md" ]; then echo "has_comment=true" >> "$GITHUB_OUTPUT"; else echo "has_comment=false" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Upload the comment
+        if: steps.result.outputs.has_comment == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: antigravity-review-${{ inputs.pr_number }}
+          path: ${{ runner.temp }}/out/review.md
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Fail the job if the review failed
+        env:
+          RC: ${{ steps.run.outputs.rc }}
+        run: |
+          if [ "$RC" != 0 ]; then echo "::error::The review tool exited with $RC; see the Run step"; exit 1; fi
+
+  # Separate job: the only one with write access, and it never sees Google credentials or runs the model.
+  post:
+    needs: review
+    if: always() && needs.review.outputs.has_comment == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+      issues: write   # PR comments are issue comments
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      PR: ${{ inputs.pr_number }}
+      SHA: ${{ needs.review.outputs.head_sha }}
+    steps:
+      - name: Download the comment
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: antigravity-review-${{ inputs.pr_number }}
+          path: ${{ runner.temp }}/out
+
+      - name: Post it once per head commit
+        run: |
+          set -euo pipefail
+          f="$RUNNER_TEMP/out/review.md"
+          [ "$(sed -n 1p "$f")" = '<!-- antigravity-review -->' ] || { echo "::error::Comment has no marker"; exit 1; }
+          sha_marker="<!-- antigravity-review-sha: $SHA -->"
+          [ "$(sed -n 2p "$f")" = "$sha_marker" ] || { echo "::error::Comment is not for $SHA"; exit 1; }
+          posted=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
+                     | jq -s --arg m "$sha_marker" 'any(.[][]; .user.type == "Bot" and (.body | contains($m)))')
+          if [ "$posted" = true ]; then
+            echo "Already posted for ${SHA:0:12}"
+            exit 0
+          fi
+          gh api -X POST "repos/$REPO/issues/$PR/comments" -F body=@"$f" --jq .html_url
